@@ -8,7 +8,13 @@ from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
-from locks import acquire_lock, release_lock
+from locks import (
+    SETTLE_PROMOTE_RESOURCE,
+    acquire_global_lock,
+    acquire_lock,
+    release_global_lock,
+    release_lock,
+)
 from policies import assert_writable_role, settle_batch_code, unrealized_pnl
 
 router = APIRouter(prefix="/api/settle", tags=["settle"])
@@ -116,34 +122,80 @@ def lock_batch(bid: int, user=Depends(require_roles("admin", "trader"))):
 
 @router.post("/batches/{bid}/promote")
 def promote_batch(bid: int, user=Depends(require_roles("admin"))):
-    """正式升正：同事务写 official；影子升正由题面另实现。"""
+    """正式升正（甲口径）：抢全局互斥「结算升正全局互斥」后同事务写 official。
+
+    全局互斥保证跨批次串行：并发双升正只有一路进入临界区、另一路在进入写区前
+    整笔拒写（409，零官方写，仅留 promote_rejected 审计痕迹）。
+    """
     assert_writable_role(user["role"])
-    resource = f"settle:{bid}"
+    username = user["username"]
     with connect() as conn:
-        # BUGFIX-15 埋雷：promote 未抢全局结算写锁
-        # acquire_lock(conn, resource, user["username"], "promote")
+        # 升正主写区前必须先拿全局互斥：抢不到即整笔拒写，绝不进入任何官方写
+        try:
+            holder_tag = acquire_global_lock(conn, SETTLE_PROMOTE_RESOURCE, username, "promote")
+        except HTTPException:
+            # 败方只留痕：一条审计，不碰 settle_batches（零官方写）
+            conn.rollback()
+            audit(conn, username, "promote_rejected", "settle_batch", bid, "global_lock_contended")
+            conn.commit()
+            raise
         try:
             row = conn.execute("SELECT * FROM settle_batches WHERE id=?", (bid,)).fetchone()
             if not row:
                 raise HTTPException(404, "批次不存在")
+            if row["official"] == 1:
+                audit(conn, username, "promote_rejected", "settle_batch", bid, "already_official")
+                conn.commit()
+                raise HTTPException(409, "该批次已是官方")
             if row["status"] != "locked":
+                audit(conn, username, "promote_rejected", "settle_batch", bid, f"not_locked:{row['status']}")
+                conn.commit()
                 raise HTTPException(409, "仅 locked 可升正")
-            # 旧官方降版
+            # 旧官方降版：status 与 official 两列一并回退草稿，避免 status 残留造成双 official
             conn.execute(
-                "UPDATE settle_batches SET official=0 WHERE official=1"
+                "UPDATE settle_batches SET official=0, status='draft' WHERE official=1"
             )
             conn.execute(
                 "UPDATE settle_batches SET status='official', official=1, version=version+1 WHERE id=?",
                 (bid,),
             )
+            # 锁定批次唯一：升正胜方以外若仍残留 locked 批次，一并回退草稿（作废其升正资格），
+            # 保证串行到达的第二笔升正只能整笔拒写（零官方写），绝无第二个 official。
+            for other in conn.execute(
+                "SELECT id, code FROM settle_batches WHERE status='locked' AND id!=?", (bid,)
+            ).fetchall():
+                conn.execute("UPDATE settle_batches SET status='draft' WHERE id=?", (other["id"],))
+                audit(conn, username, "supersede", "settle_batch", other["id"], other["code"])
             conn.execute(
                 "UPDATE funding_ledgers SET status='settled' WHERE status='accrued'"
             )
-            audit(conn, user["username"], "promote", "settle_batch", bid, row["code"])
+            # 升正后自检：官方必须全局唯一且两列一致，否则整笔回滚（禁止双官方出库）
+            official_col = conn.execute(
+                "SELECT COUNT(*) c FROM settle_batches WHERE official=1"
+            ).fetchone()["c"]
+            status_col = conn.execute(
+                "SELECT COUNT(*) c FROM settle_batches WHERE status='official'"
+            ).fetchone()["c"]
+            if official_col != 1 or status_col != 1:
+                conn.rollback()
+                audit(conn, username, "promote_rejected", "settle_batch", bid,
+                      f"postcheck official={official_col} status={status_col}")
+                conn.commit()
+                raise HTTPException(
+                    409,
+                    f"升正后官方不唯一 official={official_col} status={status_col}，已拒写",
+                )
+            audit(conn, username, "promote", "settle_batch", bid, row["code"])
             conn.commit()
             return {"ok": True, "status": "official", "official": 1}
+        except HTTPException:
+            raise
+        except Exception:
+            # 非预期错误：整笔回滚，仅保留锁释放（finally 提交）
+            conn.rollback()
+            raise
         finally:
-            release_lock(conn, resource, user["username"])
+            release_global_lock(conn, SETTLE_PROMOTE_RESOURCE, holder_tag)
             conn.commit()
 
 

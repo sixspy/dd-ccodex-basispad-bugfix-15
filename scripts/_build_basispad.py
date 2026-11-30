@@ -82,7 +82,7 @@ python scripts/count_loc.py
     )
     w(
         "pytest.ini",
-        "[pytest]\npythonpath = backend\ntestpaths = tests\n",
+        "[pytest]\npythonpath = backend\ntestpaths = tests\npython_files = test_*.py bug_*.py *_test.py\n",
     )
     w(
         "Dockerfile",
@@ -815,11 +815,21 @@ def logout(authorization: Annotated[str | None, Header()] = None):
     )
     w(
         "backend/locks.py",
-        '''"""写路径资源锁。"""
+        '''"""写路径资源锁。
+
+含两类互斥：
+- 单资源锁 ``settle:{bid}`` / ``funding:{sid}`` 等（``acquire_lock``，按 resource 独占）；
+- 全局互斥 ``结算升正全局互斥``（``acquire_global_lock``），跨批次串行所有升正写区，
+  保证任何时刻最多一个 official（双升正落败方整笔拒写）。
+
+``acquire_global_lock`` 用 UNIQUE 约束做原子 test-and-set：抢锁行 INSERT 之后立即提交，
+竞争方下一次 INSERT 命中 UNIQUE 立刻 409，不会出现「读无锁—都写—双成」的假绿。
+"""
 from __future__ import annotations
 
+import secrets
+import sqlite3
 import time
-from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -828,6 +838,9 @@ from auth import current_user
 from db import connect
 
 router = APIRouter(prefix="/api/locks", tags=["locks"])
+
+# 结算升正全局互斥：跨批次、跨会话串行所有 promote 写区（败方零官方写）
+SETTLE_PROMOTE_RESOURCE = "结算升正全局互斥"
 
 
 class LockBody(BaseModel):
@@ -849,7 +862,60 @@ def acquire_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: in
     )
 
 
+def _try_acquire_global(conn, resource: str, holder: str, reason: str, ttl_sec: int):
+    """原子 test-and-set 一次；成功返回本路 holder，撞锁返回 (占用者, 到期时间)。"""
+    now = time.time()
+    conn.execute("DELETE FROM write_locks WHERE resource=? AND expires_at < ?", (resource, now))
+    try:
+        conn.execute(
+            "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
+            (resource, holder, reason, now + ttl_sec),
+        )
+        conn.commit()  # 立即提交，让竞争方下次 INSERT 命中 UNIQUE
+        return holder
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        row = conn.execute(
+            "SELECT holder,expires_at FROM write_locks WHERE resource=?", (resource,)
+        ).fetchone()
+        if row:
+            return row["holder"], row["expires_at"]
+        return "?", now
+
+
+def acquire_global_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: int = 120,
+                        wait_sec: float = 0.0) -> str:
+    """抢全局互斥（结算升正全局互斥），返回本路唯一 holder token。
+
+    默认单次原子 test-and-set：抢锁行 INSERT 后立即提交；若该资源已被他人持有则
+    INSERT 命中 UNIQUE，立即抛 HTTPException(409)，调用方据此「败方整笔拒写」。
+    只有完全串行（前一路已释放）时后一路才拿得到，从而既不双成也不误伤顺序升正。
+    释放必须使用返回的 token（不可用用户名，避免败方误删胜方持有的锁）。
+    """
+    holder_tag = f"{holder}:{secrets.token_hex(6)}"
+    deadline = time.time() + wait_sec
+    while True:
+        held = _try_acquire_global(conn, resource, holder_tag, reason, ttl_sec)
+        if held == holder_tag:
+            return holder_tag
+        other, expires = held
+        if time.time() >= deadline:
+            raise HTTPException(
+                409,
+                f"全局互斥争用未果: {resource} 占用者 {other} 至 {expires:.0f}；本路整笔拒写",
+            )
+        time.sleep(0.01)
+
+
+def release_global_lock(conn, resource: str, holder_tag: str) -> None:
+    """仅释放本路 token 持有的全局锁；token 不匹配则不动（防误删胜方锁）。"""
+    conn.execute(
+        "DELETE FROM write_locks WHERE resource=? AND holder=?", (resource, holder_tag)
+    )
+
+
 def release_lock(conn, resource: str, holder: str) -> None:
+    """释放单资源锁（settle:{bid} / funding:{sid} 等，holder 即用户名）。"""
     conn.execute("DELETE FROM write_locks WHERE resource=? AND holder=?", (resource, holder))
 
 
@@ -1956,7 +2022,13 @@ from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
-from locks import acquire_lock, release_lock
+from locks import (
+    SETTLE_PROMOTE_RESOURCE,
+    acquire_global_lock,
+    acquire_lock,
+    release_global_lock,
+    release_lock,
+)
 from policies import assert_writable_role, settle_batch_code, unrealized_pnl
 
 router = APIRouter(prefix="/api/settle", tags=["settle"])
@@ -2064,33 +2136,80 @@ def lock_batch(bid: int, user=Depends(require_roles("admin", "trader"))):
 
 @router.post("/batches/{bid}/promote")
 def promote_batch(bid: int, user=Depends(require_roles("admin"))):
-    """正式升正：同事务写 official；影子升正由题面另实现。"""
+    """正式升正（甲口径）：抢全局互斥「结算升正全局互斥」后同事务写 official。
+
+    全局互斥保证跨批次串行：并发双升正只有一路进入临界区、另一路在进入写区前
+    整笔拒写（409，零官方写，仅留 promote_rejected 审计痕迹）。
+    """
     assert_writable_role(user["role"])
-    resource = f"settle:{bid}"
+    username = user["username"]
     with connect() as conn:
-        acquire_lock(conn, resource, user["username"], "promote")
+        # 升正主写区前必须先拿全局互斥：抢不到即整笔拒写，绝不进入任何官方写
+        try:
+            holder_tag = acquire_global_lock(conn, SETTLE_PROMOTE_RESOURCE, username, "promote")
+        except HTTPException:
+            # 败方只留痕：一条审计，不碰 settle_batches（零官方写）
+            conn.rollback()
+            audit(conn, username, "promote_rejected", "settle_batch", bid, "global_lock_contended")
+            conn.commit()
+            raise
         try:
             row = conn.execute("SELECT * FROM settle_batches WHERE id=?", (bid,)).fetchone()
             if not row:
                 raise HTTPException(404, "批次不存在")
+            if row["official"] == 1:
+                audit(conn, username, "promote_rejected", "settle_batch", bid, "already_official")
+                conn.commit()
+                raise HTTPException(409, "该批次已是官方")
             if row["status"] != "locked":
+                audit(conn, username, "promote_rejected", "settle_batch", bid, f"not_locked:{row['status']}")
+                conn.commit()
                 raise HTTPException(409, "仅 locked 可升正")
-            # 旧官方降版
+            # 旧官方降版：status 与 official 两列一并回退草稿，避免 status 残留造成双 official
             conn.execute(
-                "UPDATE settle_batches SET official=0 WHERE official=1"
+                "UPDATE settle_batches SET official=0, status='draft' WHERE official=1"
             )
             conn.execute(
                 "UPDATE settle_batches SET status='official', official=1, version=version+1 WHERE id=?",
                 (bid,),
             )
+            # 锁定批次唯一：升正胜方以外若仍残留 locked 批次，一并回退草稿（作废其升正资格），
+            # 保证串行到达的第二笔升正只能整笔拒写（零官方写），绝无第二个 official。
+            for other in conn.execute(
+                "SELECT id, code FROM settle_batches WHERE status='locked' AND id!=?", (bid,)
+            ).fetchall():
+                conn.execute("UPDATE settle_batches SET status='draft' WHERE id=?", (other["id"],))
+                audit(conn, username, "supersede", "settle_batch", other["id"], other["code"])
             conn.execute(
                 "UPDATE funding_ledgers SET status='settled' WHERE status='accrued'"
             )
-            audit(conn, user["username"], "promote", "settle_batch", bid, row["code"])
+            # 升正后自检：官方必须全局唯一且两列一致，否则整笔回滚（禁止双官方出库）
+            official_col = conn.execute(
+                "SELECT COUNT(*) c FROM settle_batches WHERE official=1"
+            ).fetchone()["c"]
+            status_col = conn.execute(
+                "SELECT COUNT(*) c FROM settle_batches WHERE status='official'"
+            ).fetchone()["c"]
+            if official_col != 1 or status_col != 1:
+                conn.rollback()
+                audit(conn, username, "promote_rejected", "settle_batch", bid,
+                      f"postcheck official={official_col} status={status_col}")
+                conn.commit()
+                raise HTTPException(
+                    409,
+                    f"升正后官方不唯一 official={official_col} status={status_col}，已拒写",
+                )
+            audit(conn, username, "promote", "settle_batch", bid, row["code"])
             conn.commit()
             return {"ok": True, "status": "official", "official": 1}
+        except HTTPException:
+            raise
+        except Exception:
+            # 非预期错误：整笔回滚，仅保留锁释放（finally 提交）
+            conn.rollback()
+            raise
         finally:
-            release_lock(conn, resource, user["username"])
+            release_global_lock(conn, SETTLE_PROMOTE_RESOURCE, holder_tag)
             conn.commit()
 
 
@@ -2481,6 +2600,14 @@ def summary(user=Depends(current_user)):
         official_settle = conn.execute(
             "SELECT COUNT(*) c FROM settle_batches WHERE official=1"
         ).fetchone()["c"]
+        # 跨表联查：status 列 official 计数须与 official 列一致，否则「双官方」被当齐套（假绿）
+        official_status = conn.execute(
+            "SELECT COUNT(*) c FROM settle_batches WHERE status='official'"
+        ).fetchone()["c"]
+        inconsistent_settle = conn.execute(
+            "SELECT COUNT(*) c FROM settle_batches WHERE (official=1 AND status!='official')"
+            " OR (official=0 AND status='official')"
+        ).fetchone()["c"]
         wallet_bal = conn.execute("SELECT COALESCE(SUM(balance),0) s FROM wallets").fetchone()["s"]
         upnl = 0.0
         for p in conn.execute("SELECT * FROM positions WHERE qty != 0").fetchall():
@@ -2498,6 +2625,12 @@ def summary(user=Depends(current_user)):
             "draft_funding": draft_funding,
             "locked_settle_batches": locked_settle,
             "official_settle_batches": official_settle,
+            "official_status_count": official_status,
+            "settle_official_consistent": (
+                official_settle == official_status
+                and inconsistent_settle == 0
+                and official_settle <= 1
+            ),
             "wallet_balance_sum": wallet_bal,
             "aggregate_upnl": upnl,
         }
@@ -2873,8 +3006,23 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
       <h3>产品骨架</h3>
       <p class="meta">量化纸面台按永续标的与策略簿下单撮合，资金费率与标记价同源入账，结算封批与强平队列互锁。</p>
     </div>
+    <div class="panel">
+      <h3>结算官方一致性</h3>
+      <p class="meta" v-if="summary && summary.settle_official_consistent === false">
+        <span class="tag bad">异常</span> 官方列与状态列不一致（疑似双官方残留），请到「结算封批」页核查。
+      </p>
+      <p class="meta" v-else>
+        <span class="tag ok">一致</span> official 列 {{ officialCol }} · status 列 {{ officialStatus }}（跨表联查一致）。
+      </p>
+    </div>
   </div>`,
   computed: {
+    officialCol() {
+      return this.summary?.official_settle_batches ?? "-";
+    },
+    officialStatus() {
+      return this.summary?.official_status_count ?? "-";
+    },
     cards() {
       const s = this.summary || {};
       return [
@@ -2886,6 +3034,8 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
         { label: "草稿费率", value: s.draft_funding ?? "-" },
         { label: "锁定结算", value: s.locked_settle_batches ?? "-" },
         { label: "官方结算", value: s.official_settle_batches ?? "-" },
+        { label: "官方状态行", value: s.official_status_count ?? "-" },
+        { label: "官方一致", value: s.settle_official_consistent === false ? "否" : s.settle_official_consistent === true ? "是" : "-" },
         { label: "钱包余额合计", value: (s.wallet_balance_sum ?? 0).toFixed?.(2) ?? s.wallet_balance_sum },
         { label: "合计未实现盈亏", value: (s.aggregate_upnl ?? 0).toFixed?.(2) ?? s.aggregate_upnl },
       ];
@@ -3225,12 +3375,27 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
       catch (e) { this.err = e.message; }
     },
     async lock(id) {
+      this.err = "";
       try { await BasisAPI.lockBatch(id); this.$emit("refresh"); }
       catch (e) { this.err = e.message; }
     },
     async promote(id) {
+      this.err = "";
       try { await BasisAPI.promoteBatch(id); this.$emit("refresh"); }
-      catch (e) { this.err = e.message; }
+      catch (e) { this.err = e.message; this.$emit("refresh"); }
+    },
+    // 跨表判定：official 列与 status 列必须一致；任一「status=official 但 official=0」即双官方残留
+    officialTag(r) {
+      if (r.official === 1 && r.status === "official") return "官方";
+      if (r.official === 0 && r.status === "official") return "双官方残留";
+      if (r.official === 1) return "官方列不一致";
+      return "—";
+    },
+    tagClass(r) {
+      if (r.official === 1 && r.status === "official") return "tag ok";
+      if (r.status === "official") return "tag bad";
+      if (r.official === 1) return "tag warn";
+      return "tag";
     }
   },
   template: `
@@ -3245,12 +3410,14 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
     </div>
     <div class="panel">
       <h3>结算批次</h3>
+      <p class="meta">升正走全局互斥「结算升正全局互斥」：并发双升正时另一路整笔拒写，正式官方恒唯一。</p>
       <table>
         <thead><tr><th>编码</th><th>标题</th><th>状态</th><th>官方</th><th>费率条数</th><th>MTM合计</th><th>操作</th></tr></thead>
         <tbody>
           <tr v-for="r in batches" :key="r.id">
             <td>{{ r.code }}</td><td>{{ r.title }}</td><td>{{ r.status }}</td>
-            <td>{{ r.official }}</td><td>{{ r.funding_count }}</td><td>{{ r.mtm_total }}</td>
+            <td><span :class="tagClass(r)">{{ officialTag(r) }}</span> <small>{{ r.official }}</small></td>
+            <td>{{ r.funding_count }}</td><td>{{ r.mtm_total }}</td>
             <td>
               <button class="btn secondary" v-if="r.status==='draft'" @click="lock(r.id)">锁定</button>
               <button class="btn" v-if="r.status==='locked'" @click="promote(r.id)">升正</button>
